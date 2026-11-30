@@ -2,7 +2,7 @@
 
 Reproduction and extension of *"A Neural Networks Committee for the Contextual Bandit Problem"* (Allesiardo, Féraud, Bouneffouf, 2014), for COMS 4726 Deep Learning (Michelle Rahman).
 
-Everything is implemented from scratch in NumPy (no deep learning libraries) and evaluated on the Forest Cover Type dataset as a contextual bandit: 7 actions (the 7 cover types), reward 1 when the chosen action equals the true class, and regret measured against a 93% offline reference.
+Everything is implemented using NumPy and evaluated on the Forest Cover Type dataset as a contextual bandit: 7 actions (the 7 cover types), reward 1 when the chosen action equals the true class, and regret measured against a 93% offline reference.
 
 ## What this repository contains
 
@@ -16,7 +16,11 @@ Everything is implemented from scratch in NumPy (no deep learning libraries) and
 ```
 notebooks/
   01_reproduction_and_extensions.ipynb   # the whole project: code, experiments, tables, diagnostics
-figures/                                  # the figures used in the paper
+figures/                                 
+  fig_clipping_regret.png                # cumulative regret after importance-weight clipping for all NB1, NB2, NB3
+  fig_nb1extension_accuracies.png        # accuracy scores for only NB1 extensions (clipping and Adam variants)
+  fig_nb1extension_regret.png            # cumulative regret for only NB1 extensions (clipping and Adam variants)
+  fig_reproduction_regret.png            # reproduction of original paper NB1, NB2, NB3 against baselines
 results/
   summary.csv                             # final table: mean and std over seeds for every algorithm
   grid_audit.json                         # NB1 hyperparameter audit (seed 0, 100k steps)
@@ -26,8 +30,6 @@ results/
 requirements.txt
 README.md
 ```
-
-The raw run files (`.npy`) and the cached dataset (`.npz`) are not stored in the repository because of their size. The notebook regenerates them.
 
 ## Experimental setup
 
@@ -67,13 +69,13 @@ Stationary = accuracy over the last 50,000 steps; non-stationary = final cumulat
 
 Main findings:
 
-- The literal reading of the NB2 and NB3 pseudocode does not reproduce the paper's results (NB3 behaves like plain NB1). The adopted readings reproduce the non-stationary ordering (NB2 and NB3 beat Banditron) but not the paper's stationary accuracies (about 76% and 73%). The readings were adopted after seeing results, using a rule fixed beforehand; this is a selection effect, and NB3's adopted reading is the one least supported by the paper's Algorithm 3.
+- The literal reading of the NB2 and NB3 pseudocode does not reproduce the paper's results (NB3 behaves like plain NB1). The adopted readings reproduce the non-stationary ordering (NB2 and NB3 beat Banditron) but not the paper's stationary accuracies (about 76% and 73%). The readings were adopted after seeing results, and NB3's adopted reading is the one least supported by the paper's Algorithm 3.
 - Unclipped NB1 collapses. Clipping at 2 or using Adam removes the collapse, and Adam with cap 2 reaches 0.752 stationary accuracy, above LinUCB.
 - On cumulative regret in the stationary stream, LinUCB still learns faster early on; the extensions' advantage is in last-50k accuracy and under drift.
 
 ## How to run
 
-1. Open `notebooks/01_reproduction_and_extensions.ipynb` in Google Colab (a CPU runtime is enough).
+1. Open `notebooks/COMSW4726_final_project.ipynb` in Google Colab (a CPU runtime is enough).
 2. Run the cells from top to bottom. Step 0 mounts Google Drive; all results are saved under `MyDrive/nb_project/`.
 3. Every full run is saved and skipped if it already exists, so rerunning a cell reloads saved results. The complete set of runs takes several hours of CPU time, mostly the NB2 and NB3 runs.
 4. If the Colab runtime resets, rerun the definition cells and the setup cell that redefines `FACTORIES` and the result loaders, then the cells that register the Adam algorithms and CTS. Saved results on Drive load without rerunning any experiment.
