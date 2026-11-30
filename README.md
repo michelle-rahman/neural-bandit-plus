@@ -1,4 +1,4 @@
-# NeuralBandit Reproduction and Extensions
+# COMSW4726 Deep Learning for Data Science Final Project -- NeuralBandit Reproduction and Extensions
 
 Reproduction and extension of *"A Neural Networks Committee for the Contextual Bandit Problem"* (Allesiardo, Féraud, Bouneffouf, 2014), for COMS 4726 Deep Learning (Michelle Rahman).
 
