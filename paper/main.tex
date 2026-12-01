@@ -1,0 +1,367 @@
+\documentclass[sigconf,nonacm,10pt]{acmart}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+\raggedbottom
+\setcounter{dbltopnumber}{4}
+\renewcommand{\dbltopfraction}{0.95}
+\renewcommand{\dblfloatpagefraction}{0.5}
+\renewcommand{\textfraction}{0.05}
+\makeatletter
+\def\@secfont{\sffamily\bfseries\Large\section@raggedright}
+\def\@subsecfont{\sffamily\bfseries\normalsize\section@raggedright}
+\makeatother
+
+\begin{document}
+
+\title{Reproducing and Extending NeuralBandit: Importance-Weight Clipping and Adam for Contextual Bandits}
+
+\author{Michelle Rahman}
+\affiliation{%
+  \institution{Columbia University}
+  \city{New York}
+  \state{NY}
+  \country{USA}
+}
+\titlenote{Course project for COMSW4726: Deep Learning for Data Science.}
+
+
+\begin{abstract}
+Contextual bandits must balance exploration and exploitation under partial feedback and non-stationarity.
+NeuralBandit assigns each action a neural network and corrects for partial feedback with importance weights, but dividing by a small exploration probability produces very large updates.
+I reproduce NeuralBandit1, 2, and 3 from scratch on Forest Cover Type, on a stationary stream and a drifting stream, and compare them with Banditron, LinUCB, and CTS.
+Importance weights reach about 1,400 for explored actions, and I test two ways to tame them: clipping the weights (on all three algorithms) and Adam and AdamW (on NeuralBandit1).
+Clipping at 2 raises NeuralBandit1's accuracy over the last 50,000 steps from 0.405 to 0.707, Adam raises it to 0.727, and Adam with clipping to 0.752, above LinUCB (0.719); under drift, Adam with clipping ends with about half of LinUCB's regret.
+\end{abstract}
+
+\maketitle
+
+%--------------------------------------------------------------------
+\section{Introduction}
+\label{sec:intro}
+
+Many web services face a contextual bandit problem: for each visitor, they pick one option (an ad, an article, a recommendation) using the visitor's profile as context, and only see the outcome of that pick. What works best can also change over time.
+Maximizing the rewards reaped from contextual bandits is difficult due to balancing exploitation versus exploration, partial feedback, and non-stationarity.
+Using deep learning in particular is difficult because it involves initializing and updating neural network settings.
+
+The paper \emph{A Neural Networks Committee for the Contextual Bandit Problem}~\cite{allesiardo2014} proposes NeuralBandit, an algorithm assigning each action a neural network to predict the probability of reward.
+Its importance-weighted updates correct for observing only the chosen action.
+It plays the action with the highest estimated reward probability while exploring others with small constant probability.
+Two extensions, NeuralBandit2 and NeuralBandit3, train many networks in parallel and use EXP3 to choose between them.
+
+One limitation of NeuralBandit is that importance-weighted updates divide by the chosen action's probability, so a rare exploration pick creates a larger update, which may destabilize SGD training.
+With the paper's exploration probability of 0.005 over 7 actions, an explored action's update is multiplied by about 1,400, while a greedy action's is multiplied by about 1.
+
+My research question is whether addressing this limitation makes the method perform better or be more robust than the original, that is, whether cumulative regret is minimized and accuracy increases compared to the baseline measurements and the original reproduction.
+I first reproduce the NeuralBandit implementation.
+Building on that reproduction, this paper makes two contributions that address the limitation, followed by a third experiment that combines them:
+(1)~\emph{Clipping the importance weights} on NeuralBandit1, NeuralBandit2, and NeuralBandit3.
+(2)~\emph{Testing Adam~\cite{kingma2015} and AdamW~\cite{loshchilov2019} against SGD}, on NeuralBandit1 only.
+(3)~\emph{Combining Adam with clipping}, tested on NeuralBandit1 only.
+All variants are evaluated on Forest Cover Type against Banditron, LinUCB, and CTS, under stationary data and abrupt drift, measuring accuracy and cumulative regret over 3 seeds and 200,000 steps.
+%--------------------------------------------------------------------
+\section{Methods and Setup}
+\label{sec:methods}
+
+\subsection{Problem setup}
+
+I use the Forest Cover Type dataset~\cite{blackard1998} (581,012 examples, 7 classes) as a contextual bandit, following the paper.
+The 10 continuous variables are recoded into 5 equal-frequency bins each, which with the binary wilderness and soil indicators gives 94 binary features.
+At each step the algorithm sees a context, plays one of 7 actions (the cover types), and receives reward 1 if the action equals the true class and 0 otherwise, without seeing the other actions' rewards.
+Regret is measured against an offline reference that is 93\% accurate, so cumulative regret is $\sum_t (0.93 - r_t)$.
+In the stationary stream the data are played from a random position in the shuffled dataset, looping when it ends.
+In the non-stationary stream the correct action shifts circularly by one class every 50,000 steps: the reward is 1 when the action equals the true class plus the current shift, modulo 7.
+
+\subsection{NeuralBandit}
+
+NeuralBandit1 (NB1) keeps one network per action: a single hidden layer of $C$ sigmoid units and a sigmoid output that estimates the probability of reward, with biases, trained on the quadratic loss.
+The greedy action is played with probability $1 - \gamma + \gamma/K$ and every other action with probability $\gamma/K$, with $\gamma = 0.005$ and $K = 7$.
+After the reward is seen, only the played action's network is updated, with its error divided by the probability $P_t(k)$ of having played it.
+This importance weight is about 1 for the greedy action and $K/\gamma = 1{,}400$ for an explored one, and it makes the update unbiased (Theorem~1 of the paper).
+NB1 uses $C = 25$ and SGD with learning rate 0.1.
+
+NB2 and NB3 run $M = 15$ NB1 models in parallel, one for each combination of hidden size $C \in \{1, 5, 25, 50, 100\}$ and learning rate in $\{0.01, 0.1, 1.0\}$.
+NB2 uses one EXP3~\cite{auer2002} to choose which model acts each round.
+NB3 keeps a separate EXP3 for each action.
+The pseudocode leaves open which probability divides each model's update; Section~\ref{sec:repro} covers how I read this.
+
+\subsection{Baselines}
+
+Banditron~\cite{kakade2008} is a multiclass perceptron with bandit feedback and the same exploration as NB1; at every round it subtracts the context from the weights of the predicted action and, when the played action is correct, adds the context divided by that action's probability to the weights of the played action.
+LinUCB~\cite{li2010} fits one ridge regression per action and plays the action with the highest predicted reward plus an uncertainty bonus scaled by $\alpha$.
+CTS~\cite{agrawal2013} uses the same ridge regressions but samples each action's score from the posterior, scaled by $v$.
+The paper does not state $\alpha$ or $v$, so I chose them from $\{0.05, 0.25, 1.0\}$ on a separate stream (seed 99, 20,000 steps), giving $\alpha = 0.25$ and $v = 0.05$.
+
+\subsection{Changes tested}
+
+\paragraph{Clipping.}
+The update weight becomes $\min(1/P_t(k), c)$.
+I selected $c = 2$ from $\{1, 2, 5, 10, 50, 100\}$ as the cap with the highest mean accuracy across the ($C$, learning rate) grid in a 100,000-step audit on seed 0; $c = 1$, which removes importance weighting entirely, was within 0.0002.
+Clipping makes the update biased, so Theorem~1 no longer applies.
+
+\paragraph{Adam and AdamW}
+Each action's network keeps its own Adam moments and step count ($\beta_1 = 0.9$, $\beta_2 = 0.999$, $\epsilon = 10^{-8}$).
+Adam's step is close to the learning rate whatever the gradient's scale, so a weight of 1,400 does not enlarge the step.
+I chose the learning rate 0.01 from $\{0.001, 0.01, 0.1\}$ with the same audit.
+AdamW adds decoupled weight decay of 0.01 on the weights.
+
+I tested clipping on NB1, NB2, and NB3, and Adam, AdamW, and Adam with clipping on NB1 only.
+
+\subsection{Experimental setup}
+
+The runs are scaled down from the paper to fit a free CPU runtime:
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+ & Paper & This work \\
+\midrule
+Steps per run & about 2.25 million & 200,000 \\
+Runs per algorithm & 10 & 3 \\
+Accuracy window & last 100,000 steps & last 50,000 steps \\
+Drift period & 500,000 steps & 50,000 (3 drifts) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On both streams I report accuracy and final cumulative regret, as the mean and standard deviation over seeds (the population form, dividing by the number of seeds). Stationary accuracy is taken over the last 50,000 steps; drift accuracy is the mean over the whole run, so it blends the phases and is not directly comparable with the stationary figure.
+Recovery time after each drift is the number of steps until smoothed accuracy returns to 90\% of its pre-drift level.
+In the 100,000-step audit on seed 0, no unclipped NB1 setting exceeded 0.50 accuracy (the best was 0.497).
+
+%--------------------------------------------------------------------
+\begin{table*}[!t]
+\centering
+\small
+\caption{Paper claims against the literal and adopted readings of NB2 and NB3. Paper values are from~\cite{allesiardo2014}. Mean $\pm$ standard deviation (population form) over 3 seeds, 200,000 steps. A dash means the paper gives no number. Drift accuracy is the mean over the whole run. The baselines are in Table~\ref{tab:adam}.}
+\label{tab:repro}
+\begin{tabular}{llccc}
+\toprule
+Metric & Algorithm & Paper & Literal reading & Adopted reading \\
+\midrule
+Stationary accuracy (last 50k) & NB2 & about 76\% & $0.553 \pm 0.012$ & $0.628 \pm 0.017$ \\
+ & NB3 & about 73\% & $0.405 \pm 0.048$ & $0.637 \pm 0.047$ \\
+\midrule
+Stationary final regret & NB2 & -- & $83{,}238 \pm 2{,}341$ & $66{,}928 \pm 3{,}904$ \\
+ & NB3 & -- & $103{,}936 \pm 9{,}306$ & $64{,}167 \pm 9{,}759$ \\
+\midrule
+Drift accuracy & NB2 & -- & $0.424 \pm 0.008$ & $0.510 \pm 0.047$ \\
+ & NB3 & -- & $0.162 \pm 0.050$ & $0.492 \pm 0.058$ \\
+\midrule
+Drift final regret & NB2 & below Banditron & $101{,}147 \pm 1{,}578$ & $84{,}063 \pm 9{,}350$ \\
+ & NB3 & below Banditron & $153{,}596 \pm 10{,}033$ & $87{,}669 \pm 11{,}601$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.72\textwidth]{figures/fig_reproduction_regret.png}
+\caption{Cumulative regret on the stationary stream (left) and the non-stationary stream (right). NB2 and NB3 use the adopted readings. Mean of 3 seeds; bands show $\pm 1$ standard deviation.}
+\label{fig:repro}
+\end{figure*}
+
+\section{Reproduction}
+\label{sec:repro}
+
+The reproduction is partial.
+The baselines and the drift ordering of NB2 and NB3 reproduce, but only after I changed how two unspecified details of the pseudocode are read, and the paper's stationary accuracies for NB2 and NB3 do not.
+
+\subsection{Open choices in the pseudocode}
+
+The pseudocode leaves two things open.
+The first is which probability divides a model's update in NB2.
+The second is which probability divides each model's update in NB3, since Algorithm~3 updates every action's EXP3 but does not say which probability the networks divide by.
+The literal reading I implemented first is:
+
+\begin{itemize}
+\item \textbf{NB2:} each model divides by its own probability of playing the chosen action.
+\item \textbf{NB3:} only the played action's EXP3 is updated, and the models divide by the combined probability of playing the action. Algorithm~3 says each EXP3 is updated, so this reading departs from it on that point.
+\end{itemize}
+
+This failed to reproduce the paper (Table~\ref{tab:repro}).
+I then ran a sensitivity analysis of seven variants on seed 0 (100,000 steps) and adopted a reading only if it passed a rule I fixed beforehand: an accuracy gain of at least 0.05 over the literal reading, positive on seeds 1 and 2, with a mean gain of at least 0.05 over seeds 0 to 2.
+Two readings passed.
+For NB2, each model divides by the mixture probability, the sum over models of the probability of choosing the model times the probability that it plays the action.
+For NB3, every action's EXP3 is updated and each model divides by its own probability.
+Updating every EXP3 with the combined probability, which is the closest to Algorithm~3's text, did not pass (its gain on seed 2 was negative).
+Because I chose these readings after seeing results, this is a selection effect. The adopted NB3 follows Algorithm~3 in updating every EXP3, but divides each model's update by its own probability rather than the combined one.
+I report both readings throughout.
+
+\subsection{Results}
+
+Table~\ref{tab:repro} compares the paper's claims with the results of both readings.
+
+Figure~\ref{fig:repro} shows cumulative regret on both streams for the adopted readings, with the baselines.
+
+The baselines behave as the paper describes.
+LinUCB reaches 0.719 on the stationary stream, matching the paper's 72\%~\cite{allesiardo2014}, and CTS tracks it closely (0.716).
+Under drift, LinUCB's accuracy falls from 0.713 in the first phase to 0.586, 0.551, and 0.590 in the following ones, because it never discounts old observations.
+Banditron reaches 0.519 after 200,000 steps, below the paper's 57\%~\cite{allesiardo2014}; a single-seed run of 1,000,000 steps gave 0.580, which suggests that run length explains the gap.
+
+Under drift, the adopted NB2 and NB3 end with a lower regret (84,063 and 87,669) than Banditron (103,763) and LinUCB (101,589), as in the paper, and with a higher accuracy (0.510 and 0.492 against 0.411 and 0.422).
+On the stationary stream they end between Banditron and LinUCB on both measures: 66,928 and 64,167 regret, against 87,293 for Banditron and 43,086 for LinUCB, and 0.628 and 0.637 accuracy, against 0.519 and 0.719.
+The literal readings do not reproduce either result: NB3 behaves like plain NB1, and NB2 only ties with Banditron and LinUCB under drift.
+
+\subsection{What is not reproduced}
+
+\begin{itemize}
+\item The stationary accuracies of NB2 and NB3 (about 76\% and 73\%) are not reached by either reading; the adopted readings give 0.628 and 0.637.
+\item NB2 does not beat NB3 on the stationary stream; with the adopted readings they tie.
+\item NB3 is not more robust than NB2 under drift; their regrets overlap within one standard deviation.
+\item LinUCB does not end behind Banditron under drift; their final regrets (101,589 and 103,763) are within noise.
+\end{itemize}
+
+%--------------------------------------------------------------------
+\section{Extensions}
+\label{sec:ext}
+
+From here on, NB2 and NB3 use the adopted readings.
+
+\subsection{Importance-weight clipping}
+
+If large weights cause the collapse, capping them should help.
+The 100,000-step audit on seed 0 points that way: mean accuracy over the ($C$, learning rate) grid is 0.685 for caps of 1, 2, and 5, then falls to 0.638 at a cap of 10, 0.536 at 50, and 0.504 at 100, and it is 0.359 with no clipping.
+
+Table~\ref{tab:clip} gives the full runs with cap 2.
+Clipping raises the stationary accuracy of all three algorithms (NB1 from 0.405 to 0.707, NB2 from 0.628 to 0.737, NB3 from 0.637 to 0.729) and lowers their final regret under drift by 31\% to 49\%; the seed-to-seed spread also shrinks.
+It also lowers the stationary regret (NB1 from 105,087 to 47,557, NB2 from 66,928 to 43,286, NB3 from 64,167 to 46,292) and raises the drift accuracy (NB1 from 0.151 to 0.529, NB2 from 0.510 to 0.642, NB3 from 0.492 to 0.656).
+Under drift, clipped NB2 and NB3 end with roughly half of the regret of LinUCB (57,567 and 54,816 against 101,589) and CTS (101,210), with a higher accuracy (0.642 and 0.656 against 0.422 and 0.424).
+On the stationary stream they end close to LinUCB's regret and not below it (43,286 and 46,292 against 43,086; Figure~\ref{fig:clip}).
+A cap of 1, which applies no importance weighting at all, gives the same result as a cap of 2 for NB1 (0.707 and 80{,}075 regret against 0.707 and 80{,}093), so the bias introduced by clipping is not visible in this setting.
+Recovery time was noisy across seeds and did not separate the variants consistently, so I draw no conclusion from it.
+
+\subsection{Adam and AdamW}
+
+Adam's step is close to the learning rate whatever the gradient's scale, which should make it much less sensitive to a weight of 1,400.
+I tested this on NB1 only.
+Table~\ref{tab:adam} is the ablation: SGD, SGD with cap 2, Adam, AdamW, and Adam with cap 2, with the baselines for reference.
+Adam alone removes the collapse (0.405 to 0.727) and ends slightly above LinUCB (0.719) and CTS (0.716) on stationary accuracy.
+AdamW is worse than Adam (0.687), so adding weight decay does not help here; the cause was not tested.
+Adam with cap 2 is the best NB1 variant on all four measures: 0.752 stationary accuracy and 39,338 stationary regret, and 0.660 drift accuracy and 53,910 drift regret.
+Under drift its regret is about half of LinUCB's (53,910 against 101,589), although its spread across seeds is larger there (7,470), and it is within noise of clipped NB3 (54,816 regret, 0.656 accuracy).
+Under drift, all three Adam variants end with lower regret than clipped SGD.
+Figures~\ref{fig:adamacc} and~\ref{fig:adamreg} show the accuracy and the regret curves.
+
+%--------------------------------------------------------------------
+\section{Discussion, Limitations, and Future Work}
+\label{sec:disc}
+
+\subsection{Interpretation}
+
+The evidence points to the size of the importance weight as a cause of the collapse.
+Accuracy in the audit falls steadily as the cap loosens, and two changes with different mechanisms, a cap on the weight and an optimizer whose step does not scale with it, both remove the collapse.
+I did not measure the size of the updates themselves (only rewards were saved), so this explanation is inferred from the outcomes and is not measured directly.
+
+\subsection{Limitations}
+
+\begin{itemize}
+\item \textbf{Scale.} 3 seeds, 200,000 steps, and a 50,000-step drift period, against 10 runs, about 2.25 million steps, and a 500,000-step period in the paper. With 3 seeds the population standard deviation I report is about 18\% smaller than the sample form. I did not test longer runs of the adopted NB2 and NB3, so the stationary mismatch with the paper may come from run length.
+\item \textbf{Drift.} Only an abrupt circular class shift was tested, not gradual drift.
+\item \textbf{Selection.} The adopted readings of NB2 and NB3 were chosen after seeing results. The adopted NB3 follows Algorithm~3 in updating every EXP3 but not in the probability that divides each update.
+\item \textbf{Hyperparameters.} NB1 uses fixed settings ($C = 25$, learning rate 0.1). The clipping runs reused learning rate 0.1, although the audit's best for cap 2 was 1.0 (0.728 against 0.695 at 100,000 steps), so the clipping gain is not a best case. All audits use one seed. Seed 0 was used both for these audits and as one of the three evaluation seeds. The unclipped NB1 baseline kept $C = 25$ and learning rate 0.1; no unclipped audit setting exceeded 0.50 accuracy (the best was 0.497), so the collapse does not depend on that choice.
+\item \textbf{Scope of Adam.} Adam and AdamW were tested on NB1 only, not inside the committees of NB2 and NB3; that needs its own learning-rate grid. The reason AdamW does worse than Adam was not tested.
+\item \textbf{Baselines.} The baselines are linear (LinUCB and CTS) and Banditron; no neural bandit baseline was included.
+\item \textbf{One dataset.} Forest Cover Type stands in for web data, where context and reward are different.
+\end{itemize}
+
+\clearpage
+\onecolumn
+\begin{table}[H]
+\centering
+\small
+\caption{Effect of clipping the importance weight at 2. Mean $\pm$ standard deviation over 3 seeds, 200,000 steps. Drift accuracy is the mean over the whole run.}
+\label{tab:clip}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccccccc}
+\toprule
+ & \multicolumn{4}{c}{Stationary stream} & \multicolumn{4}{c}{Drift stream} \\
+\cmidrule(lr){2-5} \cmidrule(lr){6-9}
+ & \multicolumn{2}{c}{Accuracy (last 50k)} & \multicolumn{2}{c}{Final regret} & \multicolumn{2}{c}{Accuracy} & \multicolumn{2}{c}{Final regret} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5} \cmidrule(lr){6-7} \cmidrule(lr){8-9}
+Algorithm & None & Cap 2 & None & Cap 2 & None & Cap 2 & None & Cap 2 \\
+\midrule
+NB1 & $0.405 \pm 0.058$ & $0.707 \pm 0.003$ & $105{,}087 \pm 11{,}531$ & $47{,}557 \pm 104$ & $0.151 \pm 0.055$ & $0.529 \pm 0.029$ & $155{,}821 \pm 11{,}047$ & $80{,}093 \pm 5{,}783$ \\
+NB2 (adopted) & $0.628 \pm 0.017$ & $0.737 \pm 0.002$ & $66{,}928 \pm 3{,}904$ & $43{,}286 \pm 205$ & $0.510 \pm 0.047$ & $0.642 \pm 0.021$ & $84{,}063 \pm 9{,}350$ & $57{,}567 \pm 4{,}261$ \\
+NB3 (adopted) & $0.637 \pm 0.047$ & $0.729 \pm 0.003$ & $64{,}167 \pm 9{,}759$ & $46{,}292 \pm 116$ & $0.492 \pm 0.058$ & $0.656 \pm 0.003$ & $87{,}669 \pm 11{,}601$ & $54{,}816 \pm 639$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.5\textwidth]{figures/fig_clipping_regret.png}
+\caption{Cumulative regret with and without importance-weight clipping. Dashed lines: no clipping; solid lines: cap 2. Mean of 3 seeds; bands show $\pm 1$ standard deviation for the solid lines.}
+\label{fig:clip}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\caption{Ablation of the NB1 update rule, with the baselines. Mean $\pm$ standard deviation over 3 seeds, 200,000 steps. Drift accuracy is the mean over the whole run.}
+\label{tab:adam}
+\begin{tabular}{lcccc}
+\toprule
+ & \multicolumn{2}{c}{Stationary stream} & \multicolumn{2}{c}{Drift stream} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ & Accuracy (last 50k) & Final regret & Accuracy & Final regret \\
+\midrule
+SGD (NB1) & $0.405 \pm 0.058$ & $105{,}087 \pm 11{,}531$ & $0.151 \pm 0.055$ & $155{,}821 \pm 11{,}047$ \\
+SGD + cap 2 & $0.707 \pm 0.003$ & $47{,}557 \pm 104$ & $0.529 \pm 0.029$ & $80{,}093 \pm 5{,}783$ \\
+Adam & $0.727 \pm 0.006$ & $43{,}771 \pm 430$ & $0.645 \pm 0.003$ & $56{,}919 \pm 493$ \\
+AdamW & $0.687 \pm 0.005$ & $49{,}720 \pm 619$ & $0.625 \pm 0.003$ & $60{,}913 \pm 575$ \\
+Adam + cap 2 & $0.752 \pm 0.002$ & $39{,}338 \pm 148$ & $0.660 \pm 0.037$ & $53{,}910 \pm 7{,}470$ \\
+\midrule
+LinUCB & $0.719 \pm 0.003$ & $43{,}086 \pm 98$ & $0.422 \pm 0.021$ & $101{,}589 \pm 4{,}181$ \\
+CTS & $0.716 \pm 0.001$ & $43{,}525 \pm 462$ & $0.424 \pm 0.010$ & $101{,}210 \pm 2{,}073$ \\
+Banditron & $0.519 \pm 0.015$ & $87{,}293 \pm 328$ & $0.411 \pm 0.015$ & $103{,}763 \pm 3{,}079$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.5\textwidth]{figures/fig_nb1extension_accuracies.png}
+\caption{NB1 accuracy by update rule: last 50,000 steps on the stationary stream (left) and the whole run on the non-stationary stream (right). Horizontal lines show the baselines. Error bars show $\pm 1$ standard deviation over 3 seeds.}
+\label{fig:adamacc}
+\end{figure}
+\twocolumn[{%
+\centering
+\includegraphics[width=0.7\textwidth]{figures/fig_nb1extension_regret.png}
+\captionof{figure}{Cumulative regret of the NB1 update rules, with the baselines. Mean of 3 seeds; bands show $\pm 1$ standard deviation.}\label{fig:adamreg}
+\vspace{1em}
+}]
+
+
+
+
+\subsection{Future work}
+
+The most direct next steps are to apply Adam inside NB2 and NB3, to log the size of the updates directly, to test gradual drift and a real advertising or recommendation log, to run longer with 10 seeds, and to try an adaptive cap in place of a fixed one.
+
+\subsection{Reproducibility}
+
+The code, the saved results, and the figures are at \url{https://github.com/michelle-rahman/neural-bandit-plus}.
+One notebook runs every experiment in Google Colab; each full run is saved and reloaded rather than recomputed, and the final table is stored in \texttt{results/summary.csv}.
+
+\section{Conclusion}
+
+The literal reading of NeuralBandit's pseudocode did not reproduce the paper's results, and the readings I adopted recover its ordering under drift but not its stationary accuracies.
+The importance weight, which reaches about 1,400 for an explored action, is a likely cause of the collapse of NB1: clipping it, or using Adam, removes the collapse, and the two together give the best result, 0.752 accuracy against 0.719 for LinUCB and about half of LinUCB's regret under drift.
+These results come from 3 seeds, 200,000 steps, and one dataset, and Adam was tested on NB1 only, so they should be confirmed with longer runs and on the committee algorithms.
+
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
